@@ -397,6 +397,15 @@ def _reverse_charge_grid(
     return None, _NO_SINGLE_PURCHASE_GRID[category]
 
 
+def _document_subtotals(root: ET.Element) -> list[ET.Element]:
+    """The document's own VAT breakdown: the subtotals of its document-level TaxTotal.
+
+    An invoice line may carry a TaxTotal of its own (the Belgian e-FFF export does), whose
+    subtotals repeat the document's: read with them, every base and VAT would count twice.
+    """
+    return root.findall("cac:TaxTotal/cac:TaxSubtotal", _NS)
+
+
 def _build_vat_lines(
     root: ET.Element,
     *,
@@ -420,8 +429,7 @@ def _build_vat_lines(
     flags: list[str] = []
     reasons: list[str] = []
     grid_defaulted = False
-    subtotals = root.findall(".//cac:TaxSubtotal", _NS)
-    for sub in subtotals:
+    for sub in _document_subtotals(root):
         base = _dec(_text(sub.find("cbc:TaxableAmount", _NS)))
         vat = _dec(_text(sub.find("cbc:TaxAmount", _NS)))
         pct = _dec(_text(sub.find(".//cbc:Percent", _NS)))
@@ -560,7 +568,7 @@ def _build_sale_vat_lines(
     """
     lines: list[dict] = []
     reasons: list[str] = []
-    for sub in root.findall(".//cac:TaxSubtotal", _NS):
+    for sub in _document_subtotals(root):
         base = _dec(_text(sub.find("cbc:TaxableAmount", _NS))) or Decimal("0")
         vat = _dec(_text(sub.find("cbc:TaxAmount", _NS))) or Decimal("0")
         if base == 0 and vat == 0:
@@ -592,7 +600,7 @@ def _has_negative_amount(root: ET.Element, payable: Decimal | None) -> bool:
     """The total, or a subtotal's base or VAT, is below zero."""
     amounts = [payable] + [
         _dec(_text(sub.find(f"cbc:{name}", _NS)))
-        for sub in root.findall(".//cac:TaxSubtotal", _NS)
+        for sub in _document_subtotals(root)
         for name in ("TaxableAmount", "TaxAmount")
     ]
     return any(amount is not None and amount < 0 for amount in amounts)

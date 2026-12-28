@@ -1187,3 +1187,65 @@ def test_the_vat_return_declares_the_vat_due_on_a_reverse_charged_purchase(batch
         "59": "105.00",
     }
     assert [w.code for w in result.warnings] == ["reverse_charge_rate"]
+
+
+# --- a line that carries its own TaxTotal (the Belgian e-FFF export) -----------------------
+
+
+def _with_lines(document: bytes, *lines: tuple[str, str, str, str]) -> bytes:
+    """``document`` with one InvoiceLine per ``(base, VAT, percent, category)``, each with
+    its own TaxTotal and TaxSubtotal, as the e-FFF export writes them."""
+    root = document.decode("utf-8")
+    end = root.rindex("</")
+    body = "".join(
+        "<cac:InvoiceLine><cbc:ID>1</cbc:ID>"
+        f'<cbc:LineExtensionAmount currencyID="EUR">{base}</cbc:LineExtensionAmount>'
+        f'<cac:TaxTotal><cbc:TaxAmount currencyID="EUR">{vat}</cbc:TaxAmount>'
+        "<cac:TaxSubtotal>"
+        f'<cbc:TaxableAmount currencyID="EUR">{base}</cbc:TaxableAmount>'
+        f'<cbc:TaxAmount currencyID="EUR">{vat}</cbc:TaxAmount>'
+        f"<cac:TaxCategory><cbc:ID>{category}</cbc:ID><cbc:Percent>{percent}</cbc:Percent>"
+        "<cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>"
+        "</cac:TaxSubtotal></cac:TaxTotal></cac:InvoiceLine>"
+        for base, vat, percent, category in lines
+    )
+    return (root[:end] + body + root[end:]).encode("utf-8")
+
+
+def test_a_line_s_own_vat_subtotal_is_not_counted_a_second_time():
+    document = _with_lines(
+        _bis3(payable="121.00"), ("60.00", "12.60", "21", "S"), ("40.00", "8.40", "21", "S")
+    )
+    res = parse_ubl_invoice(document)
+    assert res.ok, res.review_reasons
+    assert res.parsed["amount_incl_vat"] == "121.00"
+    assert res.parsed["vat_lines"] == [
+        {"vat_rate": "0.21", "base_amount": "100.00", "vat_amount": "21.00", "vat_grid_code": "82"}
+    ]
+
+
+def test_a_sale_s_lines_with_their_own_vat_subtotals_keep_the_document_s_breakdown():
+    document = _with_lines(
+        _sale(
+            payable="174.00",
+            subtotals=(("100.00", "21.00", "21", "S"), ("50.00", "3.00", "6", "S")),
+        ),
+        ("100.00", "21.00", "21", "S"),
+        ("50.00", "3.00", "6", "S"),
+    )
+    res = parse_ubl_invoice(document, own_company=_alpha())
+    assert res.ok, res.review_reasons
+    assert [(x["base_amount"], x["vat_grid_code"]) for x in res.parsed["vat_lines"]] == [
+        ("100.00", "03"),
+        ("50.00", "01"),
+    ]
+
+
+def test_a_discount_line_does_not_make_the_invoice_negative():
+    """A line may be negative (a discount); the invoice is not, and is read as one."""
+    document = _with_lines(
+        _bis3(payable="121.00"), ("120.00", "25.20", "21", "S"), ("-20.00", "-4.20", "21", "S")
+    )
+    res = parse_ubl_invoice(document)
+    assert res.ok, res.review_reasons
+    assert res.parsed["vat_lines"][0]["base_amount"] == "100.00"
