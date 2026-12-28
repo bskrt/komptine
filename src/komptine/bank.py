@@ -608,8 +608,9 @@ def _parse_ibanfirst_row(
 _BELFIUS_TX_RE = re.compile(
     r"^\s*(\d{4})\s+(\d{2}-\d{2}-\d{4})\s+\(VAL\.\s*(\d{2}-\d{2}-\d{4})\)\s+([+-])\s*([\d.,]+)\s*$"
 )
-_BELFIUS_SOLDE_RE = re.compile(r"^SOLDE AU\b")
-_BELFIUS_STMT_DATE_RE = re.compile(r"DATE :\s*(\d{2})-(\d{2})-(\d{4})")
+# A statement in French or in Dutch: the same layout, other words.
+_BELFIUS_SOLDE_RE = re.compile(r"^(?:SOLDE AU|SALDO OP)\b")
+_BELFIUS_STMT_DATE_RE = re.compile(r"(?:DATE|DATUM) :\s*(\d{2})-(\d{2})-(\d{4})")
 # IBAN with digit-only groups (BE and most EU): avoids greedily swallowing a
 # trailing counterparty name written as 4-letter words after the number.
 _BELFIUS_IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?:\s?\d{4})+)\b")
@@ -620,10 +621,14 @@ _BELFIUS_NOISE_RE = re.compile(
     r"|BUSINESS PACK|COMMUNICATION PRODUIT|DECOMPTE GLOBAL|SOLDE/COMPART"
     r"|SOLDE INDICATIF|CONTRE-VALEUR|CE PRODUIT|PLUS D'INFOS|GARANTIE BANCAIRE"
     r"|ANNEXE AU MOUVEMENT|^\s*-+\s*BE|^\s*-+\s*$"
+    # The same furniture in a Dutch statement; a later page's header is its date and page.
+    r"|Karel Rogierplein|RPR Brussel|Verzekeringsagent|DATUM :|BLZ\. :"
+    r"|^\s*\d{2}-\d{2}-\d{4}\s+\d+/\d+\s*$"
 )
 _BELFIUS_FEE_RE = re.compile(
     r"PARTICIPATION AUX FRAIS|CO[UÛ]T (?:GESTION|SERVICE)|FRAIS DE CONFECTION"
-    r"|FRAIS (?:DE|D')|ABONNEMENT|COTISATION",
+    r"|FRAIS (?:DE|D')|ABONNEMENT|COTISATION"
+    r"|DEELNEMING IN DE KOSTEN|AANMAAKKOSTEN|BEHEERSKOSTEN",
     re.IGNORECASE,
 )
 
@@ -649,8 +654,13 @@ def _extract_belfius_counterparty(desc: str, own_iban: str) -> tuple[str | None,
             iban = cand
             break
     name = None
-    # SEPA direct debit: "... POUR <creditor> (COMMUNICATION|REFERENCE) ..."
-    sepa = re.search(r"\bPOUR\s+(.+?)\s+(?:COMMUNICATION|REFERENCE)", desc, re.IGNORECASE)
+    # SEPA direct debit: "... POUR <creditor> (COMMUNICATION|REFERENCE) ...", in Dutch
+    # "... VOOR <creditor> (MEDEDELING|REFERTE) ..."
+    sepa = re.search(
+        r"\b(?:POUR|VOOR)\s+(.+?)\s+(?:COMMUNICATION|REFERENCE|MEDEDELING|REFERTE)",
+        desc,
+        re.IGNORECASE,
+    )
     if sepa:
         name = " ".join(sepa.group(1).split())
     elif _BELFIUS_FEE_RE.search(desc):
@@ -664,7 +674,8 @@ def _parse_belfius_pdf(
     """Extract transactions from a Belfius PDF account statement.
 
     Belfius offers no CSV/CODA export here — only PDF statements — but the PDFs
-    are text-based with a regular layout, so parsing is purely deterministic
+    are text-based with a regular layout, in French or in Dutch (``SALDO OP``, ``VOOR …
+    MEDEDELING``), so parsing is purely deterministic
     (no OCR/LLM, hence no risk of a mis-read amount). Each statement runs from
     an opening ``SOLDE AU`` to a closing ``SOLDE AU``; transaction lines in
     between are ``NNNN  DD-MM-YYYY  (VAL. DD-MM-YYYY)  ±amount`` followed by

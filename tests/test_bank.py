@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -1746,6 +1747,63 @@ def test_belfius_attachment_filename_never_becomes_counterparty_account():
     assert "expense-1000000000001-01.pdf" in rows[0]["free_comm"]
     # A real IBAN in the same narrative as a filename is still extracted.
     assert rows[1]["counterparty_account"] == "BE68539007547034"
+
+
+_BELFIUS_DUTCH_SAMPLE = f"""\
+Belfius Bank NV
+Karel Rogierplein 11 - 1210 Brussel
+                                                  DATUM :      31-03-2025
+                                                  BLZ. :              2/1
+-----------------  {_spaced(BELFIUS_IBAN)}  BIC: GKCCBEBB  ------------------
+SALDO OP   01-03-2025                    EUR                   +10.000,00
+
+0001  05-03-2025  (VAL. 01-03-2025)                             -    7,67
+  DEELNEMING IN DE KOSTEN VOOR HET HOUDEN VAN UW BELFIUS
+
+0002  10-03-2025  (VAL. 10-03-2025)                             -  117,00
+  UW EUROPESE DOMICILIERING AAAABBBBCCCC0001 VOOR Exemple
+  Energie MEDEDELING: +++111/2223/33491+++ REFERTE SCHULDEISER:
+  4000001
+
+Belfius Bank NV
+Karel Rogierplein 11 - 1210 Brussel
+RPR Brussel
+Verzekeringsagent FSMA nr. 019649 A - MEZ 4944
+                               31-03-2025                             2/2
+-------------------------  {_spaced(BELFIUS_IBAN)}  -------------------------
+
+0003  20-03-2025  (VAL. 20-03-2025)                             +1.000,00
+  INSTANT STORTING VAN BE68 5390 0754 7034 ACME BV
+
+0004  25-03-2025  (VAL. 25-03-2025)                             -    2,42
+  AANMAAKKOSTEN CODA/XML REPORTING - ZIE BIJLAGE
+
+SALDO OP   31-03-2025 20:53              EUR                   +10.872,91
+"""
+
+
+def test_belfius_reads_a_dutch_statement():
+    """The Dutch statement has the French one's layout with other words (SALDO OP,
+    DATUM, VOOR … MEDEDELING): every movement is read and the statement foots."""
+    rows = _parse_belfius_text(_BELFIUS_DUTCH_SAMPLE, BELFIUS_IBAN, "batch", "EUR")
+    assert [Decimal(r["amount"]) for r in rows] == [
+        Decimal("-7.67"),
+        Decimal("-117.00"),
+        Decimal("1000.00"),
+        Decimal("-2.42"),
+    ]
+    assert sum(Decimal(r["amount"]) for r in rows) == Decimal("872.91")  # 10872.91 - 10000
+    assert rows[0]["bank_ref"] == "BLF-20250331-0001"
+    assert [r["counterparty_name"] for r in rows] == ["Belfius", "Exemple Energie", None, "Belfius"]
+    assert rows[1]["structured_comm"] == "+++111/2223/33491+++"
+    assert rows[2]["counterparty_account"] == "BE68539007547034"
+
+
+def test_belfius_dutch_page_furniture_stays_out_of_the_narrative():
+    rows = _parse_belfius_text(_BELFIUS_DUTCH_SAMPLE, BELFIUS_IBAN, "batch", "EUR")
+    narratives = " ".join(json.loads(r["raw_data"])["desc"] for r in rows)
+    for furniture in ("Rogierplein", "RPR Brussel", "Verzekeringsagent", "BLZ", "2/2"):
+        assert furniture not in narratives
 
 
 # ---------------------------------------------------------------------------

@@ -29,7 +29,7 @@ uv run compta <slug> import bank <file> --bank-account BE00000000000000 --format
 | AION / UniCredit CSV | `aion` | |
 | BNP Paribas Fortis CSV (FR/NL) | `bnp` | |
 | KBC CSV (French headers) | `kbc` | overlapping exports can duplicate rows — import non-overlapping periods |
-| Belfius PDF statements | `belfius` | each statement is checked: opening balance + movements = closing balance |
+| Belfius PDF statements (French or Dutch) | `belfius` | each statement is checked: opening balance + movements = closing balance |
 | Pleo CSV/XLSX | `pleo` | or `import pleo-pack` to attach the receipts at the same time |
 | IbanFirst CSV/XLSX | `ibanfirst` | |
 | Stripe payouts | `import stripe-payouts` | books gross sales, refunds and fees through a clearing account, the sales on the income account you name (`--income-account 700`, or the company's own 70x); first record the prefix of its documents' numbers once: `company set --ticket-document-prefix <prefix> --username agent`. An item whose label holds none of komptine's words for access, accommodation or a donation is taxed at 21 %: name the event's own items once with `company set --ticket-item-natures "<words>=access" --username agent` |
