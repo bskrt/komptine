@@ -26,6 +26,7 @@ from decimal import Decimal
 
 from komptine.db import Connection, Row
 from komptine.exceptions import KomptineError, MissingRateError, ValidationError
+from komptine.exercise import load_closing
 from komptine.i18n import M_
 
 IMPAIRMENT_EXPENSE_ACCOUNT = "651"
@@ -296,6 +297,9 @@ def create_position(
     journal_entry_id: int | None = None,
 ) -> int:
     """Create a new position and return its ID."""
+    from komptine.exercise import require_calendar_year
+
+    require_calendar_year(conn, "the register of positions in other currencies")
     if revaluation_rule not in VALID_RULES:
         raise ValidationError(f"Invalid revaluation_rule: {revaluation_rule}")
 
@@ -1217,7 +1221,7 @@ def position_pnl_details(
     from_date: str,
     to_date: str,
 ) -> list[PositionPnlDetail]:
-    """Per-atom non-EUR P&L detail for one calendar year.
+    """Per-atom non-EUR P&L detail for one financial year.
 
     The atoms of :func:`position_pnl_breakdown`, one :class:`PositionPnlDetail`
     per anchor leg / realisation / held impairment / residual, so the ledger
@@ -1225,17 +1229,16 @@ def position_pnl_details(
     ``position_pnl_breakdown`` is a per-account sum of ``natural_amount`` over
     this list — the two cannot diverge.
     """
-    from_year = int(from_date[:4])
-    to_year = int(to_date[:4])
-    if not (from_date.endswith("-01-01") and to_date.endswith("-12-31") and from_year == to_year):
+    closing = load_closing(conn)
+    year = closing.year_of(to_date)
+    if (from_date, to_date) != closing.bounds(year):
         raise ValidationError(
-            f"position_pnl_details requires a single full calendar year "
+            f"position_pnl_details requires a single full financial year "
             f"(got {from_date}..{to_date})"
         )
 
-    year = from_year
-    rate_date = f"{year}-12-31"
-    prior_rate_date = f"{year - 1}-12-31"
+    rate_date = to_date
+    prior_rate_date = closing.end(year - 1)
 
     total = (
         net_position_carrying(conn, rate_date)

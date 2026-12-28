@@ -164,21 +164,23 @@ def payment_document_hold(
     by the ``allow_filed_year`` override, and booking that payment completes the
     correction the override stands for.
     """
+    from komptine.exercise import load_closing
     from komptine.year_close import year_lock
 
+    closing = load_closing(conn)
     rows = conn.execute(
         "SELECT d.id, d.document_date FROM allocations a "
         "JOIN documents d ON d.id = a.document_id AND d.is_void = 0 "
-        "WHERE a.bank_transaction_id = ? AND substr(d.document_date, 1, 4) != ? "
+        f"WHERE a.bank_transaction_id = ? AND {closing.sql_year('d.document_date')} != ? "
         "ORDER BY d.document_date, d.id",
-        (bank_tx_id, entry_date[:4]),
+        (bank_tx_id, closing.year_of(entry_date)),
     ).fetchall()
     locks: dict[int, str | None] = {}
     for row in rows:
         day = row["document_date"]
         if not day[:4].isdigit():
             continue
-        year = int(day[:4])
+        year = closing.year_of(day)
         if year not in locks:
             locks[year] = year_lock(conn, year)
         if not locks[year] or (locks[year] == "BNB-filed" and not filed):
@@ -1792,9 +1794,11 @@ def _vat_expansion_atoms(
                 weights.update(_split_entry_document_weights(conn, batch))
             rows.extend(extra)
 
+    from komptine.exercise import load_closing
     from komptine.year_close import legacy_credit_note_years
 
-    legacy_years = {str(year) for year in legacy_credit_note_years(conn)}
+    legacy_years = legacy_credit_note_years(conn)
+    closing = load_closing(conn) if legacy_years else None
     # Mixed credit notes (positive credited subtotals + negative charged subtotals)
     # on a gross split entry (lines on both sides, e.g. Dr 600 121.00 for goods and
     # Cr 416 150.00 for a returned deposit) attribute each subtotal strictly to the
@@ -1837,7 +1841,7 @@ def _vat_expansion_atoms(
         proportion = alloc_abs / doc_abs if doc_abs else Decimal("1")
         raw_vat = Decimal(str(row["vat_amount"]))
         raw_base_val = Decimal(str(row["base_amount"]))
-        legacy = row["recognition_date"][:4] in legacy_years
+        legacy = closing is not None and closing.year_of(row["recognition_date"]) in legacy_years
         mixed_split = mixed_split_cache.get((row["entry_id"], row["document_id"]))
         if not legacy and mixed_split is not None and mixed_split[0] == "gross_split":
             _, pos_w, neg_w = mixed_split

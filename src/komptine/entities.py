@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 
 from komptine.db import Connection, IntegrityError
 from komptine.exceptions import ValidationError
+from komptine.exercise import load_closing
 from komptine.utils import looks_like_account_number
 
 logger = logging.getLogger("komptine.entities")
@@ -958,8 +959,8 @@ def check_iban_entity_conflicts(
     )
     params: list = []
     if year is not None:
-        sql += "AND strftime('%Y', bt.tx_date) = ? "
-        params.append(str(year))
+        sql += f"AND {load_closing(conn).sql_year('bt.tx_date')} = ? "
+        params.append(year)
     sql += "ORDER BY bt.tx_date"
     rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]

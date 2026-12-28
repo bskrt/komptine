@@ -1103,11 +1103,15 @@ CREATE TABLE IF NOT EXISTS form_275f_data (
 
 -- Year-closed safety-net triggers: prevent journal mutations in closed years,
 -- unless a closed_year_correction_active marker row is held (sanctioned bypass).
+-- An entry belongs to the exercise its date falls in, named after the year it closes in:
+-- komptine.exercise.Closing.year_of, in SQL (financial_year_end, 31 December without it).
 CREATE TRIGGER IF NOT EXISTS trg_journal_entries_closed_year_insert
 BEFORE INSERT ON journal_entries
 WHEN EXISTS (
     SELECT 1 FROM year_snapshots
-    WHERE year = CAST(SUBSTR(NEW.entry_date, 1, 4) AS INTEGER)
+    WHERE year = CAST(SUBSTR(NEW.entry_date, 1, 4) AS INTEGER) + (SUBSTR(NEW.entry_date, 6, 2) > COALESCE(
+        (SELECT SUBSTR(value, 1, 2) FROM company_info WHERE key = 'financial_year_end'), '12'
+    ))
       AND superseded_at IS NULL
 ) AND NOT EXISTS (SELECT 1 FROM closed_year_correction_active)
 BEGIN
@@ -1118,7 +1122,9 @@ CREATE TRIGGER IF NOT EXISTS trg_journal_entries_closed_year_delete
 BEFORE DELETE ON journal_entries
 WHEN EXISTS (
     SELECT 1 FROM year_snapshots
-    WHERE year = CAST(SUBSTR(OLD.entry_date, 1, 4) AS INTEGER)
+    WHERE year = CAST(SUBSTR(OLD.entry_date, 1, 4) AS INTEGER) + (SUBSTR(OLD.entry_date, 6, 2) > COALESCE(
+        (SELECT SUBSTR(value, 1, 2) FROM company_info WHERE key = 'financial_year_end'), '12'
+    ))
       AND superseded_at IS NULL
 ) AND NOT EXISTS (SELECT 1 FROM closed_year_correction_active)
 BEGIN
@@ -1130,7 +1136,9 @@ BEFORE INSERT ON journal_entry_lines
 WHEN EXISTS (
     SELECT 1 FROM year_snapshots ys
     JOIN journal_entries je ON je.id = NEW.entry_id
-    WHERE ys.year = CAST(SUBSTR(je.entry_date, 1, 4) AS INTEGER)
+    WHERE ys.year = CAST(SUBSTR(je.entry_date, 1, 4) AS INTEGER) + (SUBSTR(je.entry_date, 6, 2) > COALESCE(
+        (SELECT SUBSTR(value, 1, 2) FROM company_info WHERE key = 'financial_year_end'), '12'
+    ))
       AND ys.superseded_at IS NULL
 ) AND NOT EXISTS (SELECT 1 FROM closed_year_correction_active)
 BEGIN
@@ -1142,7 +1150,9 @@ BEFORE DELETE ON journal_entry_lines
 WHEN EXISTS (
     SELECT 1 FROM year_snapshots ys
     JOIN journal_entries je ON je.id = OLD.entry_id
-    WHERE ys.year = CAST(SUBSTR(je.entry_date, 1, 4) AS INTEGER)
+    WHERE ys.year = CAST(SUBSTR(je.entry_date, 1, 4) AS INTEGER) + (SUBSTR(je.entry_date, 6, 2) > COALESCE(
+        (SELECT SUBSTR(value, 1, 2) FROM company_info WHERE key = 'financial_year_end'), '12'
+    ))
       AND ys.superseded_at IS NULL
 ) AND NOT EXISTS (SELECT 1 FROM closed_year_correction_active)
 BEGIN
@@ -1156,8 +1166,12 @@ BEFORE UPDATE OF entry_date, journal_code, description, bank_transaction_id ON j
 WHEN EXISTS (
     SELECT 1 FROM year_snapshots
     WHERE year IN (
-        CAST(SUBSTR(OLD.entry_date, 1, 4) AS INTEGER),
-        CAST(SUBSTR(NEW.entry_date, 1, 4) AS INTEGER)
+        CAST(SUBSTR(OLD.entry_date, 1, 4) AS INTEGER) + (SUBSTR(OLD.entry_date, 6, 2) > COALESCE(
+        (SELECT SUBSTR(value, 1, 2) FROM company_info WHERE key = 'financial_year_end'), '12'
+    )),
+        CAST(SUBSTR(NEW.entry_date, 1, 4) AS INTEGER) + (SUBSTR(NEW.entry_date, 6, 2) > COALESCE(
+        (SELECT SUBSTR(value, 1, 2) FROM company_info WHERE key = 'financial_year_end'), '12'
+    ))
     )
       AND superseded_at IS NULL
 ) AND NOT EXISTS (SELECT 1 FROM closed_year_correction_active)
@@ -1170,7 +1184,9 @@ BEFORE UPDATE ON journal_entry_lines
 WHEN EXISTS (
     SELECT 1 FROM year_snapshots ys
     JOIN journal_entries je ON je.id IN (OLD.entry_id, NEW.entry_id)
-    WHERE ys.year = CAST(SUBSTR(je.entry_date, 1, 4) AS INTEGER)
+    WHERE ys.year = CAST(SUBSTR(je.entry_date, 1, 4) AS INTEGER) + (SUBSTR(je.entry_date, 6, 2) > COALESCE(
+        (SELECT SUBSTR(value, 1, 2) FROM company_info WHERE key = 'financial_year_end'), '12'
+    ))
       AND ys.superseded_at IS NULL
 ) AND NOT EXISTS (SELECT 1 FROM closed_year_correction_active)
 BEGIN

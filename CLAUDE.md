@@ -214,6 +214,7 @@ Long form — the rules, guards and lessons inside each — in [`design/modules.
 | `biztax_pdf.py` | The ISoc computation's PDF for the administration: the return's figures only |
 | `bnb.py` | BNB XBRL/iXBRL export: PCMN→rubric aggregation, reclassifications, identification guard, annex text |
 | `bnb_import.py` | Import of a filed CBSO XBRL by **inverting `bnb`'s emission tables** (never a second mapping): comparatives + identity (`import_prior_xbrl`, audited) and the opening draft (`opening_draft`). Unread facts are listed, never dropped |
+| `exercise.py` | The closing date (`financial_year_end`): exercise ↔ dates, `require_calendar_year`. ⛔ Never `date.year` or `f"{year}-12-31"` for an exercise (`design/financial-year.md`) |
 | `company.py` | The company's own settings in `company_info` (name, numbers, VAT regime, legal form, address, contact): one validated, audited writer `set_company` (`komptine company set/show`), never raw SQL. The deposit's only source of name and numbers; numbers and model refused once anything is filed. `is_partnership`: an SNC/VOF or SComm/CommV, from the form's name (`legal_form_code`) |
 | `bnb_identity.py` | The yearly BNB identity from the CLI: identification, directors, annex texts — audited writers that start from the inherited copy (`komptine bnb identity`, `komptine bnb directors`, `komptine bnb set-text`); never a write a BNB-filed year inherits |
 | `intercompany.py` | Cross-company reconciliation; config single-sourced in the canonical company's DB (`company_info.intercompany_canonical`) |

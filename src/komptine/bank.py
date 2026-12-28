@@ -18,6 +18,7 @@ from pathlib import Path
 
 from komptine.db import Connection, Row
 from komptine.exceptions import ValidationError
+from komptine.exercise import load_closing
 from komptine.statements import (
     STATEMENT_FORMATS,
     ImportPlan,
@@ -1681,7 +1682,8 @@ def import_bank_csv(
     # Reject if any transaction written or removed falls in a closed year
     from komptine.year_close import check_year_closed
 
-    for y in sorted({int(r["tx_date"][:4]) for r in parsed_rows + removed}):
+    closing = load_closing(conn)
+    for y in sorted({closing.year_of(r["tx_date"]) for r in parsed_rows + removed}):
         check_year_closed(conn, y)
 
     # Phase 2: one transaction. The rows go in one multi-row INSERT (one SQL statement

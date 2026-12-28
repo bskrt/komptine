@@ -13,6 +13,7 @@ from typing import Any
 from komptine.accounts import depreciable_asset_sql
 from komptine.branding import display_name
 from komptine.db import Connection, OperationalError, sql_money_sum
+from komptine.exercise import exercise_end, exercise_of, exercise_start, load_closing
 from komptine.i18n import M_, join_messages
 
 
@@ -61,27 +62,33 @@ class AuditCheck:
 # ---------------------------------------------------------------------------
 
 
-def _years_from(values) -> list[str]:
-    """Distinct calendar years, ascending, from ISO date-ish strings.
+def _years_from(conn: Connection, values) -> list[str]:
+    """Distinct exercises, ascending, from ISO dates; a bare year is taken as it is.
 
     A missing or unparseable date yields ``"?"`` rather than being dropped: an
     undated offender must still be counted, otherwise a failure could report an
     empty year list while having real subjects.
     """
+    closing = load_closing(conn)
     years: set[str] = set()
     for value in values:
         text = str(value or "")
-        years.add(text[:4] if len(text) >= 4 and text[:4].isdigit() else "?")
+        if not (len(text) >= 4 and text[:4].isdigit()):
+            years.add("?")
+        elif closing.is_calendar or not text[5:7].isdigit():
+            years.add(text[:4])
+        else:
+            years.add(str(closing.year_of(text)))
     return sorted(years)
 
 
-def _year_clause(alias: str, col: str, year: int | None) -> tuple[str, list]:
+def _year_clause(conn: Connection, alias: str, col: str, year: int | None) -> tuple[str, list]:
     """Return a SQL AND-clause and params to filter by year, or empty if None."""
     if year is None:
         return "", []
     return (
         f" AND {alias}.{col} >= ? AND {alias}.{col} <= ?",
-        [f"{year}-01-01", f"{year}-12-31"],
+        list(load_closing(conn).bounds(year)),
     )
 
 
@@ -101,7 +108,7 @@ def _check_balanced_entries(conn: Connection, year: int | None = None) -> AuditC
     check = functools.partial(
         AuditCheck, M_("Balanced entries"), severity="error", description=desc
     )
-    yc, yp = _year_clause("je", "entry_date", year)
+    yc, yp = _year_clause(conn, "je", "entry_date", year)
     # Single query: aggregate per entry, filter unbalanced, exclude cross-currency.
     # Cross-currency = entry has >1 distinct currency, honouring the convention
     # that NULL original_currency means EUR (matches _validate_lines and
@@ -165,7 +172,7 @@ def _check_unbooked_bank_txs(conn: Connection, year: int | None = None) -> Audit
     check = functools.partial(
         AuditCheck, M_("Unbooked bank transactions"), severity="error", description=desc
     )
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     unbooked = conn.execute(
         "SELECT bt.id, bt.amount, "
         "  COALESCE(off.offset_total, '0') AS offset_total "
@@ -207,7 +214,8 @@ def _check_unallocated_in_closed_periods(conn: Connection, year: int | None = No
     check = functools.partial(
         AuditCheck, M_("Unbooked in closed periods"), severity="warning", description=desc
     )
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
+    year_sql = load_closing(conn).sql_year
     unbooked = conn.execute(
         "SELECT bt.id, bt.amount, "
         "  COALESCE(off.offset_total, '0') AS offset_total "
@@ -221,7 +229,7 @@ def _check_unallocated_in_closed_periods(conn: Connection, year: int | None = No
         "    FROM bank_transaction_offsets"
         "  ) GROUP BY bt_id"
         ") off ON off.bt_id = bt.id "
-        f"WHERE CAST(SUBSTR(bt.tx_date, 1, 4) AS INTEGER) IN "
+        f"WHERE {year_sql('bt.tx_date')} IN "
         f"(SELECT year FROM year_snapshots WHERE superseded_at IS NULL){yc} "
         "AND bt.id NOT IN ("
         "  SELECT bank_transaction_id FROM journal_entries"
@@ -255,7 +263,7 @@ def _check_internal_transfers_balance(conn: Connection, year: int | None = None)
         severity="error",
         description=desc,
     )
-    yc, yp = _year_clause("je", "entry_date", year)
+    yc, yp = _year_clause(conn, "je", "entry_date", year)
     rows = conn.execute(
         "SELECT jel.debit, jel.credit "
         "FROM journal_entry_lines jel "
@@ -293,7 +301,7 @@ def _check_duplicate_bank_bookings(conn: Connection, year: int | None = None) ->
     check = functools.partial(
         AuditCheck, M_("No duplicate bank bookings"), severity="error", description=desc
     )
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     rows = conn.execute(
         "SELECT je.bank_transaction_id, COUNT(*) AS n "
         "FROM journal_entries je "
@@ -357,7 +365,7 @@ def _check_bank_document_amount_consistency(
     check = functools.partial(
         AuditCheck, M_("Bank↔document amount consistency"), severity="error", description=desc
     )
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     rows = conn.execute(
         "SELECT bt.id, bt.amount, d.amount_incl_vat, "
         "  d.currency, bt.currency AS bt_currency, "
@@ -441,7 +449,7 @@ def _check_bank_entry_amount_consistency(conn: Connection, year: int | None = No
     check = functools.partial(
         AuditCheck, M_("Bank booking matches statement"), severity="error", description=desc
     )
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     rows = conn.execute(
         "SELECT je.id AS entry_id, bt.id AS tx_id, bt.tx_date, bt.currency, "
         "  CAST(bt.amount AS REAL) AS amount, bt.account_code, "
@@ -492,7 +500,7 @@ def _doc_exempt_bank_txs(conn: Connection, year: int | None = None) -> set[int]:
     from komptine.accounts import get_doc_exempt_info
 
     exempt = get_doc_exempt_info(conn)
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     rows = conn.execute(
         "SELECT bt.id, bt.doc_not_required, jel.account_code "
         "FROM bank_transactions bt "
@@ -540,7 +548,7 @@ def _check_partially_allocated_bank_txs(
     check = functools.partial(
         AuditCheck, M_("Bank transaction allocation coverage"), severity="warning", description=desc
     )
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     rows = conn.execute(
         "SELECT bt.id, bt.counterparty_name, bt.amount, "
         "a.allocated_amount, "
@@ -660,7 +668,7 @@ def _check_partially_allocated_documents(
     check = functools.partial(
         AuditCheck, M_("Document allocation coverage"), severity="warning", description=desc
     )
-    yc, yp = _year_clause("d", "document_date", year)
+    yc, yp = _year_clause(conn, "d", "document_date", year)
     rows = conn.execute(
         "SELECT d.id, d.supplier_or_customer, d.document_number, "
         "d.amount_incl_vat, d.currency, d.document_date, a.allocated_amount "
@@ -788,7 +796,7 @@ def _check_allocations_to_voided_docs(
     check = functools.partial(
         AuditCheck, M_("Allocations to voided documents"), severity="error", description=desc
     )
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     rows = conn.execute(
         "SELECT a.id, a.bank_transaction_id, a.document_id, "
         "bt.counterparty_name, bt.amount "
@@ -838,7 +846,7 @@ def _check_multi_doc_bank_entries(
     check = functools.partial(
         AuditCheck, M_("Multiple documents per bank entry"), severity="warning", description=desc
     )
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     rows = conn.execute(
         "SELECT a.bank_transaction_id, COUNT(DISTINCT a.document_id) as cnt, "
         f"       {sql_money_sum('a.allocated_amount')} as total_alloc, "
@@ -1009,7 +1017,7 @@ def _check_document_over_allocation(
     check = functools.partial(
         AuditCheck, M_("Document over-allocation"), severity="error", description=desc
     )
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     ccy = "COALESCE(NULLIF(d.currency, ''), 'EUR')"
     cols = (
         "d.amount_incl_vat, d.currency, d.document_date, d.supplier_or_customer, d.document_number "
@@ -1097,7 +1105,7 @@ def _recoverable_vat_on_asset_debits(
         resolve_vat_deductibility,
     )
 
-    yc, yp = _year_clause("je", "entry_date", year)
+    yc, yp = _year_clause(conn, "je", "entry_date", year)
     rows = conn.execute(
         "SELECT jel.id AS line_id, jel.account_code, "
         "  dvl.vat_amount, dvl.vat_grid_code, d.id AS doc_id, d.document_date, "
@@ -1160,8 +1168,8 @@ def _check_fixed_asset_register_coverage(
     check = functools.partial(
         AuditCheck, M_("Fixed-asset register coverage"), severity="warning", description=desc
     )
-    yc_je, yp_je = _year_clause("je", "entry_date", year)
-    yc_fa, yp_fa = _year_clause("fa", "acquisition_date", year)
+    yc_je, yp_je = _year_clause(conn, "je", "entry_date", year)
+    yc_fa, yp_fa = _year_clause(conn, "fa", "acquisition_date", year)
 
     gl_rows = conn.execute(
         "SELECT jel.account_code, jel.debit, jel.credit "
@@ -1258,8 +1266,7 @@ def _fa_note_open_years(conn: Connection) -> list[int]:
     from komptine.biztax import exercise_for_year
 
     row = conn.execute(
-        "SELECT MIN(substr(entry_date, 1, 4)) AS lo, MAX(substr(entry_date, 1, 4)) AS hi "
-        "FROM journal_entries"
+        "SELECT MIN(entry_date) AS lo, MAX(entry_date) AS hi FROM journal_entries"
     ).fetchone()
     if not row or row["lo"] is None:
         return []
@@ -1270,7 +1277,7 @@ def _fa_note_open_years(conn: Connection) -> list[int]:
         ).fetchall()
     }
     years: list[int] = []
-    for y in range(int(row["lo"]), int(row["hi"]) + 1):
+    for y in load_closing(conn).exercises_touched(row["lo"], row["hi"]):
         if y in filed:
             continue
         end = exercise_for_year(conn, y)[-1]
@@ -1339,7 +1346,7 @@ def _check_fa_note_ties_to_balance_sheet(
     for y in years:
         try:
             fa = fa_note_movements(conn, y)
-            bs = balance_sheet(conn, f"{y}-12-31")
+            bs = balance_sheet(conn, exercise_end(conn, y))
             iva_bs = Decimal("0")
             mva_bs = Decimal("0")
             for row in bs.assets:
@@ -1442,9 +1449,10 @@ def _check_class2_credits_without_register_event(
         asset_class="2",
     )
     check = functools.partial(AuditCheck, name, severity="warning", description=desc)
-    yc_je, yp_je = _year_clause("je", "entry_date", year)
+    yc_je, yp_je = _year_clause(conn, "je", "entry_date", year)
     jel = _class2_non_contra("jel")
     d = _class2_non_contra("d")
+    year_sql = load_closing(conn).sql_year
     rows = conn.execute(
         "SELECT je.id AS entry_id, je.entry_date, je.description, "
         "       jel.account_code, jel.credit "
@@ -1459,8 +1467,7 @@ def _check_class2_credits_without_register_event(
         "AND NOT EXISTS ("
         "  SELECT 1 FROM fixed_assets fd "
         "  WHERE fd.is_void = 0 AND fd.asset_account = jel.account_code "
-        "  AND fd.disposal_date >= substr(je.entry_date, 1, 4) || '-01-01' "
-        "  AND fd.disposal_date <= substr(je.entry_date, 1, 4) || '-12-31'"
+        f"  AND {year_sql('fd.disposal_date')} = {year_sql('je.entry_date')}"
         ") "
         "AND NOT EXISTS ("
         "  SELECT 1 FROM fixed_assets fo "
@@ -1493,7 +1500,7 @@ def _check_class2_credits_without_register_event(
                 asset_class="2",
                 credits="; ".join(parts),
             ),
-            years=_years_from(r["entry_date"] for r in rows),
+            years=_years_from(conn, (r["entry_date"] for r in rows)),
         )
     return check(
         passed=True,
@@ -1579,7 +1586,7 @@ def _check_fixed_asset_depreciation_booked(
             "JOIN journal_entries je ON je.id = jel.entry_id "
             f"WHERE {depreciable_asset_sql('jel.account_code')} "
             "AND je.entry_date <= ?",
-            (f"{year}-12-31",),
+            (exercise_end(conn, year),),
         ).fetchall()
         fa_balance = sum(
             (Decimal(r["debit"] or "0") - Decimal(r["credit"] or "0") for r in fa_rows),
@@ -1595,7 +1602,7 @@ def _check_fixed_asset_depreciation_booked(
                     "not itemised?",
                     amount=f"{fa_balance:.2f}",
                     classes="20-27",
-                    date=f"{year}-12-31",
+                    date=exercise_end(conn, year),
                 ),
             )
         return check(
@@ -1610,7 +1617,7 @@ def _check_fixed_asset_depreciation_booked(
         expected_by_account[a.depreciation_account] += depreciation_for_year(a, year)
     expected = sum(expected_by_account.values(), Decimal("0"))
 
-    yc, yp = _year_clause("je", "entry_date", year)
+    yc, yp = _year_clause(conn, "je", "entry_date", year)
     booked_by_account: dict[str, Decimal] = defaultdict(Decimal)
     for r in conn.execute(
         "SELECT jel.account_code, jel.debit, jel.credit "
@@ -1753,7 +1760,7 @@ def _check_vat_expansion_consistency(
     check = functools.partial(
         AuditCheck, M_("VAT expansion consistency"), severity="error", description=desc
     )
-    yc, yp = _year_clause("je", "entry_date", year)
+    yc, yp = _year_clause(conn, "je", "entry_date", year)
 
     # 1. Per-entry documented total from VAT allocation chain,
     #    scaled by allocation proportion.  Excludes entries where all
@@ -1849,7 +1856,7 @@ def _check_documents_missing_vat_lines(
     check = functools.partial(
         AuditCheck, M_("Documents with VAT but no VAT lines"), severity="warning", description=desc
     )
-    yc, yp = _year_clause("d", "document_date", year)
+    yc, yp = _year_clause(conn, "d", "document_date", year)
     rows = conn.execute(
         "SELECT d.id, d.supplier_or_customer, d.document_number, d.vat_amount "
         "FROM documents d "
@@ -1920,7 +1927,7 @@ def _check_vat_cap_inheritance(conn: Connection, year: int | None = None) -> Aud
 
     policy = load_company_vat_policy(conn)
     no_deduction = (
-        not policy.any_deductible_in(f"{year}-01-01", f"{year}-12-31")
+        not policy.any_deductible_in(*load_closing(conn).bounds(year))
         if year is not None
         else policy.never_deductible
     )
@@ -1933,7 +1940,7 @@ def _check_vat_cap_inheritance(conn: Connection, year: int | None = None) -> Aud
             ),
         )
 
-    yc, yp = _year_clause("je", "entry_date", year)
+    yc, yp = _year_clause(conn, "je", "entry_date", year)
     rows = conn.execute(
         "SELECT jel.account_code, COUNT(DISTINCT jel.id) AS n_lines, MAX(acc.label) AS label, "
         "MIN(COALESCE(d.document_date, edl.vat_date, je.entry_date)) AS first_activity "
@@ -2014,7 +2021,7 @@ def _check_documents_without_entity(
     check = functools.partial(
         AuditCheck, M_("Documents without entity"), severity="warning", description=desc
     )
-    yc, yp = _year_clause("d", "document_date", year)
+    yc, yp = _year_clause(conn, "d", "document_date", year)
     rows = conn.execute(
         "SELECT COUNT(*) as cnt FROM documents d "
         f"WHERE d.is_void = 0 AND d.not_invoice_or_assimilated = 0 AND d.entity_id IS NULL{yc}",
@@ -2045,7 +2052,7 @@ def _check_allocated_docs_without_entity(
     check = functools.partial(
         AuditCheck, M_("Allocated docs without entity"), severity="error", description=desc
     )
-    yc, yp = _year_clause("d", "document_date", year)
+    yc, yp = _year_clause(conn, "d", "document_date", year)
     rows = conn.execute(
         "SELECT d.id, d.supplier_or_customer, d.document_number, d.document_date, "
         "       bt.id AS tx_id, bt.counterparty_name "
@@ -2090,7 +2097,7 @@ def _check_unmapped_supplier_names(
     check = functools.partial(
         AuditCheck, M_("Unmapped supplier names"), severity="warning", description=desc
     )
-    yc, yp = _year_clause("d", "document_date", year)
+    yc, yp = _year_clause(conn, "d", "document_date", year)
     rows = conn.execute(
         "SELECT DISTINCT d.supplier_or_customer "
         "FROM documents d "
@@ -2160,11 +2167,13 @@ def _check_unlinked_documents_outnumber_bank_txs(
         ratio=_UNLINKED_DOCS_PER_TX,
     )
     check = functools.partial(AuditCheck, name, severity="warning", description=desc)
-    dc, dp = _year_clause("d", "document_date", year)
-    tc, tp = _year_clause("bt", "tx_date", year)
+    dc, dp = _year_clause(conn, "d", "document_date", year)
+    tc, tp = _year_clause(conn, "bt", "tx_date", year)
+    year_sql = load_closing(conn).sql_year
     rows = conn.execute(
         "WITH unlinked AS ("
-        "  SELECT d.entity_id, substr(d.document_date, 1, 4) AS yr, COUNT(*) AS n_docs"
+        f"  SELECT d.entity_id, {year_sql('d.document_date')} AS yr, "
+        "    COUNT(*) AS n_docs"
         "  FROM documents d"
         "  WHERE d.is_void = 0 AND d.not_invoice_or_assimilated = 0"
         "    AND d.duplicate_of IS NULL AND d.entity_id IS NOT NULL"
@@ -2173,19 +2182,21 @@ def _check_unlinked_documents_outnumber_bank_txs(
         "    AND NOT EXISTS (SELECT 1 FROM allocations a WHERE a.document_id = d.id)"
         "    AND NOT EXISTS (SELECT 1 FROM entry_document_links l WHERE l.document_id = d.id)"
         f"{dc}"
-        "  GROUP BY d.entity_id, substr(d.document_date, 1, 4)"
+        f"  GROUP BY d.entity_id, {year_sql('d.document_date')}"
         "), txs AS ("
-        "  SELECT bt.entity_id, substr(bt.tx_date, 1, 4) AS yr, COUNT(*) AS n_txs"
+        f"  SELECT bt.entity_id, {year_sql('bt.tx_date')} AS yr, "
+        "    COUNT(*) AS n_txs"
         "  FROM bank_transactions bt"
         f"  WHERE bt.entity_id IS NOT NULL{tc}"
-        "  GROUP BY bt.entity_id, substr(bt.tx_date, 1, 4)"
+        f"  GROUP BY bt.entity_id, {year_sql('bt.tx_date')}"
         ") "
         "SELECT u.yr, e.name, u.n_docs, COALESCE(t.n_txs, 0) AS n_txs "
         "FROM unlinked u "
         "JOIN entities e ON e.id = u.entity_id "
         "LEFT JOIN txs t ON t.entity_id = u.entity_id AND t.yr = u.yr "
         "WHERE u.n_docs >= ? AND u.n_docs >= ? * COALESCE(t.n_txs, 0) "
-        "  AND EXISTS (SELECT 1 FROM bank_transactions s WHERE substr(s.tx_date, 1, 4) = u.yr) "
+        "  AND EXISTS (SELECT 1 FROM bank_transactions s "
+        f"              WHERE {year_sql('s.tx_date')} = u.yr) "
         "ORDER BY u.yr, u.n_docs DESC, e.name",
         [*dp, *tp, _UNLINKED_DOCS_MIN, _UNLINKED_DOCS_PER_TX],
     ).fetchall()
@@ -2219,7 +2230,7 @@ def _check_unlinked_documents_outnumber_bank_txs(
             shown=shown,
             more=more,
         ),
-        years=_years_from(r["yr"] for r in rows),
+        years=_years_from(conn, (r["yr"] for r in rows)),
     )
 
 
@@ -2441,7 +2452,7 @@ def _check_orphaned_allocations(conn: Connection) -> AuditCheck:
     count = len(rows)
     if count > 0:
         # The year comes from whichever side survived; both gone ⇒ "?".
-        years = _years_from(r["dt"] for r in rows)
+        years = _years_from(conn, (r["dt"] for r in rows))
         return check(
             passed=False,
             details=M_(
@@ -2492,7 +2503,7 @@ def _check_attributed_but_unbooked(conn: Connection) -> AuditCheck:
         ")"
     ).fetchall()
     flagged = [
-        (r["id"], r["tx_date"][:4] if r["tx_date"] else "????")
+        (r["id"], str(exercise_of(conn, r["tx_date"])) if r["tx_date"] else "????")
         for r in rows
         if Decimal(str(r["offset_total"])) < abs(Decimal(r["amount"]))
     ]
@@ -2550,7 +2561,7 @@ def _check_implied_vat_on_offset_txs(conn: Connection) -> AuditCheck:
     if rows:
         ids = ", ".join(str(r["tx_id"]) for r in rows[:20])
         suffix = M_(" (and {count} more)", count=len(rows) - 20) if len(rows) > 20 else ""
-        years = _years_from(r["tx_date"] for r in rows)
+        years = _years_from(conn, (r["tx_date"] for r in rows))
         return check(
             passed=False,
             details=M_(
@@ -2613,7 +2624,7 @@ def _check_over_explained_offsets(conn: Connection) -> AuditCheck:
     if flagged:
         preview = "; ".join(flagged[:10])
         suffix = M_(" (and {count} more)", count=len(flagged) - 10) if len(flagged) > 10 else ""
-        years = _years_from(flagged_dates)
+        years = _years_from(conn, flagged_dates)
         return check(
             passed=False,
             details=M_(
@@ -2675,7 +2686,7 @@ def _check_excluded_documents_still_linked(conn: Connection) -> AuditCheck:
             for r in flagged[:10]
         )
         suffix = M_(" (and {count} more)", count=len(flagged) - 10) if len(flagged) > 10 else ""
-        years = _years_from(r["document_date"] for r in flagged)
+        years = _years_from(conn, (r["document_date"] for r in flagged))
         return check(
             passed=False,
             details=M_(
@@ -2751,7 +2762,7 @@ def _check_offset_account_divergence(conn: Connection) -> AuditCheck:
     if diverging:
         preview = "; ".join(diverging[:5])
         suffix = M_(" (and {count} more)", count=len(diverging) - 5) if len(diverging) > 5 else ""
-        years = _years_from(diverging_dates)
+        years = _years_from(conn, diverging_dates)
         return check(
             passed=False,
             details=M_(
@@ -2806,7 +2817,7 @@ def _check_mangled_document_numbers(conn: Connection) -> AuditCheck:
         f"{(f['supplier'] or '?')[:22]} {f['document_date']} {f['mangled']}" for f in found[:5]
     )
     suffix = M_(" (and {count} more)", count=len(found) - 5) if len(found) > 5 else ""
-    years = _years_from(f["document_date"] for f in found)
+    years = _years_from(conn, (f["document_date"] for f in found))
     return check(
         passed=False,
         details=M_(
@@ -2892,7 +2903,7 @@ def _check_deducted_invoices_missing_from_komptine(
     suffix = M_(" (and {count} more)", count=len(rows) - 5) if len(rows) > 5 else ""
     # The archive's `year` is the RETURN period the deduction was declared in,
     # not the invoice date — that is the year whose VAT position is exposed.
-    years = _years_from(r["year"] for r in rows)
+    years = _years_from(conn, (r["year"] for r in rows))
     return check(
         passed=False,
         details=M_(
@@ -2931,7 +2942,7 @@ def _check_valid_account_references(conn: Connection) -> AuditCheck:
     ).fetchall()
     count = len(rows)
     if count > 0:
-        years = _years_from(r["dt"] for r in rows)
+        years = _years_from(conn, (r["dt"] for r in rows))
         codes = sorted({r["code"] for r in rows if r["code"]})
         suffix = M_(" (and {count} more)", count=len(codes) - 10) if len(codes) > 10 else ""
         return check(
@@ -3015,7 +3026,7 @@ def _check_seeded_chart_labels(conn: Connection) -> AuditCheck:
         by_year: dict[int, Decimal] = {}
         for r in lines_by_code.get(code, []):
             balance += Decimal(r["debit"] or "0") - Decimal(r["credit"] or "0")
-            by_year[int(str(r["entry_date"])[:4])] = balance
+            by_year[exercise_of(conn, r["entry_date"])] = balance
         if not by_year:
             return []
         out: list[str] = []
@@ -3048,7 +3059,7 @@ def _check_seeded_chart_labels(conn: Connection) -> AuditCheck:
         )
         years.update(ys)
     for s in stale:
-        posted = _years_from(r["entry_date"] for r in lines_by_code.get(s.code, []))
+        posted = _years_from(conn, (r["entry_date"] for r in lines_by_code.get(s.code, [])))
         tail = M_(", posted in {years}", years=", ".join(posted)) if posted else M_(", no posting")
         parts.append(
             M_(
@@ -3084,15 +3095,16 @@ def _check_balance_sheet_equation(conn: Connection, max_year: int | None = None)
 
     from komptine.reports import balance_sheet
 
+    year_sql = load_closing(conn).sql_year("entry_date")
     if max_year is not None:
         years = conn.execute(
-            "SELECT DISTINCT SUBSTR(entry_date, 1, 4) AS yr "
-            "FROM journal_entries WHERE SUBSTR(entry_date, 1, 4) <= ? ORDER BY yr",
-            (str(max_year),),
+            f"SELECT DISTINCT {year_sql} AS yr FROM journal_entries "
+            "WHERE entry_date <= ? ORDER BY yr",
+            (exercise_end(conn, max_year),),
         ).fetchall()
     else:
         years = conn.execute(
-            "SELECT DISTINCT SUBSTR(entry_date, 1, 4) AS yr FROM journal_entries ORDER BY yr"
+            f"SELECT DISTINCT {year_sql} AS yr FROM journal_entries ORDER BY yr"
         ).fetchall()
 
     if not years:
@@ -3106,7 +3118,7 @@ def _check_balance_sheet_equation(conn: Connection, max_year: int | None = None)
     failed_years: list[str] = []
     for row in years:
         yr = row["yr"]
-        bs = balance_sheet(conn, f"{yr}-12-31")
+        bs = balance_sheet(conn, exercise_end(conn, yr))
         # Round to cents before comparing: balance_sheet sums via CAST(... AS
         # REAL), so sub-cent float noise (e.g. 0.010000000002) can otherwise tip
         # a true <=1-cent rounding just past the threshold and flag a phantom
@@ -3114,13 +3126,13 @@ def _check_balance_sheet_equation(conn: Connection, max_year: int | None = None)
         diff = (bs.total_assets - bs.total_liabilities_equity).quantize(Decimal("0.01"))
         if abs(diff) > threshold:
             failures.append(f"{yr}: diff={diff}")
-            failed_years.append(yr)
+            failed_years.append(str(yr))
 
     if failures:
         return check(
             passed=False,
             details=M_("Assets ≠ Liabilities+Equity: {failures}", failures="; ".join(failures)),
-            years=_years_from(failed_years),
+            years=_years_from(conn, failed_years),
         )
     return check(
         passed=True,
@@ -3150,7 +3162,7 @@ def derived_component_residuals(
     (no position register, no fixed assets) are simply absent.
     """
     residuals: dict[str, Decimal] = {}
-    prev_end, end = f"{year - 1}-12-31", f"{year}-12-31"
+    prev_end, end = exercise_end(conn, year - 1), exercise_end(conn, year)
 
     # --- Sub-cent GL amounts ----------------------------------------------
     # The balance sheet quantizes each account's balance to the cent while the
@@ -3160,9 +3172,9 @@ def derived_component_residuals(
     rows = conn.execute(
         "SELECT jel.debit AS deb, jel.credit AS cred "
         "FROM journal_entry_lines jel JOIN journal_entries je ON je.id = jel.entry_id "
-        "WHERE SUBSTR(je.entry_date, 1, 4) = ? "
+        "WHERE je.entry_date >= ? AND je.entry_date <= ? "
         "AND (jel.original_currency IS NULL OR jel.original_currency = 'EUR')",
-        (str(year),),
+        load_closing(conn).bounds(year),
     ).fetchall()
     lost = Decimal("0")
     for r in rows:
@@ -3181,7 +3193,7 @@ def derived_component_residuals(
         opening = sum(accumulated_by_account(conn, prev_end).values(), Decimal("0"))
         closing = sum(accumulated_by_account(conn, end).values(), Decimal("0"))
         charge = sum(
-            depreciation_shortfall_by_account(conn, f"{year}-01-01", end).values(),
+            depreciation_shortfall_by_account(conn, exercise_start(conn, year), end).values(),
             Decimal("0"),
         )
         residuals["depreciation"] = (closing - opening) - charge
@@ -3207,7 +3219,7 @@ def derived_component_residuals(
         bs_side = sum(_signed_position_carrying(conn, totals, end).values(), Decimal("0"))
         residuals["positions_basis"] = bs_side - net_position_carrying(conn, end)
 
-        flow = position_pnl_breakdown(conn, f"{year}-01-01", end)
+        flow = position_pnl_breakdown(conn, exercise_start(conn, year), end)
         signed_flow = Decimal("0")
         for code, amount in flow.items():
             row = conn.execute(
@@ -3218,7 +3230,7 @@ def derived_component_residuals(
         expected = (
             net_position_carrying(conn, end)
             - net_position_carrying(conn, prev_end)
-            - funding_into_positions(conn, f"{year}-01-01", end)
+            - funding_into_positions(conn, exercise_start(conn, year), end)
         )
         residuals["positions_flow"] = signed_flow - expected
     except Exception:  # noqa: BLE001 - no position register is not a discrepancy
@@ -3265,7 +3277,7 @@ def _year_end_rows(conn: Connection, year: int, snapshots: dict[int, str]):
         )
     from komptine.reports import balance_sheet
 
-    live = balance_sheet(conn, f"{year}-12-31")
+    live = balance_sheet(conn, exercise_end(conn, year))
     return (
         [(r.account_code, r.balance) for r in live.liabilities_equity],
         [(r.account_code, r.balance) for r in live.assets],
@@ -3300,10 +3312,8 @@ def _check_net_assets_alarm(conn: Connection, max_year: int | None = None) -> Au
     check = functools.partial(
         AuditCheck, name, severity="warning", description=desc, scope="global"
     )
-    last = conn.execute(
-        "SELECT MAX(SUBSTR(entry_date, 1, 4)) AS yr FROM journal_entries"
-    ).fetchone()
-    if last is None or last["yr"] is None:
+    last = conn.execute("SELECT MAX(entry_date) AS d FROM journal_entries").fetchone()
+    if last is None or last["d"] is None:
         return check(
             passed=True,
             details=M_("No journal entries to check"),
@@ -3333,7 +3343,9 @@ def _check_net_assets_alarm(conn: Connection, max_year: int | None = None) -> Au
                 "applied to it"
             ),
         )
-    through = int(last["yr"]) if max_year is None else min(int(last["yr"]), max_year)
+    through = exercise_of(conn, last["d"])
+    if max_year is not None:
+        through = min(through, max_year)
     snapshots = {
         r["year"]: r["balance_sheet_json"]
         for r in conn.execute(
@@ -3383,7 +3395,7 @@ def _check_net_assets_alarm(conn: Connection, max_year: int | None = None) -> Au
         return check(
             passed=False,
             details=join_messages("; ", failures),
-            years=_years_from(failed_years),
+            years=_years_from(conn, failed_years),
         )
     return check(
         passed=True,
@@ -3424,15 +3436,15 @@ def _check_debt_maturity_reassessed(conn: Connection, max_year: int | None = Non
     check = functools.partial(
         AuditCheck, name, severity="warning", description=desc, scope="global"
     )
-    last = conn.execute(
-        "SELECT MAX(SUBSTR(entry_date, 1, 4)) AS yr FROM journal_entries"
-    ).fetchone()
-    if last is None or last["yr"] is None:
+    last = conn.execute("SELECT MAX(entry_date) AS d FROM journal_entries").fetchone()
+    if last is None or last["d"] is None:
         return check(
             passed=True,
             details=M_("No journal entries to check"),
         )
-    through = int(last["yr"]) if max_year is None else min(int(last["yr"]), max_year)
+    through = exercise_of(conn, last["d"])
+    if max_year is not None:
+        through = min(through, max_year)
     snapshots = {
         r["year"]: r["balance_sheet_json"]
         for r in conn.execute(
@@ -3485,7 +3497,7 @@ def _check_debt_maturity_reassessed(conn: Connection, max_year: int | None = Non
             passed=False,
             severity="error" if inconsistent else "warning",
             details=join_messages("; ", inconsistent + unanswered),
-            years=_years_from(failed_years),
+            years=_years_from(conn, failed_years),
         )
     return check(
         passed=True,
@@ -3541,7 +3553,7 @@ def _check_document_dates_plausible(conn: Connection) -> AuditCheck:
             shown=shown,
             more=more,
         ),
-        years=_years_from(r["document_date"] for r in rows),
+        years=_years_from(conn, (r["document_date"] for r in rows)),
     )
 
 
@@ -3597,7 +3609,7 @@ def _check_sub_cent_journal_amounts(conn: Connection) -> AuditCheck:
     if offenders:
         preview = "; ".join(offenders[:5])
         suffix = M_(" (and {count} more)", count=len(offenders) - 5) if len(offenders) > 5 else ""
-        years = _years_from(offender_dates)
+        years = _years_from(conn, offender_dates)
         return check(
             passed=False,
             details=M_(
@@ -3651,11 +3663,11 @@ def _check_derived_component_symmetry(
     # depreciation charge lands in years where nothing was booked at all — so
     # skipping quiet years would skip exactly the drift this check exists for.
     bounds = conn.execute(
-        "SELECT MIN(CAST(SUBSTR(entry_date, 1, 4) AS INTEGER)) AS lo, "
-        "MAX(CAST(SUBSTR(entry_date, 1, 4) AS INTEGER)) AS hi FROM journal_entries"
+        "SELECT MIN(entry_date) AS lo, MAX(entry_date) AS hi FROM journal_entries"
     ).fetchone()
-    lo = bounds["lo"] if bounds else None
-    hi = bounds["hi"] if bounds else None
+    closing = load_closing(conn)
+    lo = closing.year_of(bounds["lo"]) if bounds["lo"] else None
+    hi = closing.year_of(bounds["hi"]) if bounds["hi"] else None
     last = hi if max_year is None else max_year
     years = list(range(lo, last + 1)) if lo is not None and last is not None and last >= lo else []
     if not years:
@@ -3684,7 +3696,7 @@ def _check_derived_component_symmetry(
                 preview=preview,
                 suffix=suffix,
             ),
-            years=_years_from(failed_years),
+            years=_years_from(conn, failed_years),
         )
     return check(
         passed=True,
@@ -3727,17 +3739,15 @@ def _check_ledger_trial_balance_consistency(
     )
 
     if year is None:
-        bounds = conn.execute(
-            "SELECT MAX(CAST(SUBSTR(entry_date, 1, 4) AS INTEGER)) AS hi FROM journal_entries"
-        ).fetchone()
-        year = bounds["hi"] if bounds else None
+        bounds = conn.execute("SELECT MAX(entry_date) AS hi FROM journal_entries").fetchone()
+        year = exercise_of(conn, bounds["hi"]) if bounds["hi"] else None
     if year is None:
         return check(
             passed=True,
             details=M_("No journal entries to check"),
         )
 
-    to_date = f"{year}-12-31"
+    to_date = exercise_end(conn, year)
     tb = {
         r.account_code: r.closing_debit - r.closing_credit
         for r in trial_balance(conn, from_date=None, to_date=to_date)
@@ -3810,20 +3820,24 @@ def _check_entity_backfill_needed(conn: Connection) -> AuditCheck:
     )
     # Counted per year, so the reader sees whether the unlinked records sit in a
     # filed year or in the one being worked on.
+    year_sql = load_closing(conn).sql_year
     iban_rows = conn.execute(
-        "SELECT SUBSTR(bt.tx_date, 1, 4) AS yr, COUNT(*) AS n FROM bank_transactions bt "
+        f"SELECT {year_sql('bt.tx_date')} AS yr, COUNT(*) AS n "
+        "FROM bank_transactions bt "
         "JOIN entity_ibans ei ON ei.iban = bt.counterparty_account "
         "WHERE bt.entity_id IS NULL GROUP BY yr"
     ).fetchall()
 
     alias_tx_rows = conn.execute(
-        "SELECT SUBSTR(bt.tx_date, 1, 4) AS yr, COUNT(*) AS n FROM bank_transactions bt "
+        f"SELECT {year_sql('bt.tx_date')} AS yr, COUNT(*) AS n "
+        "FROM bank_transactions bt "
         "JOIN entity_aliases ea ON ea.alias = bt.counterparty_name COLLATE NOCASE "
         "WHERE bt.entity_id IS NULL GROUP BY yr"
     ).fetchall()
 
     alias_doc_rows = conn.execute(
-        "SELECT SUBSTR(d.document_date, 1, 4) AS yr, COUNT(*) AS n FROM documents d "
+        f"SELECT {year_sql('d.document_date')} AS yr, COUNT(*) AS n "
+        "FROM documents d "
         "JOIN entity_aliases ea ON ea.alias = d.supplier_or_customer COLLATE NOCASE "
         "WHERE d.entity_id IS NULL AND d.is_void = 0 GROUP BY yr"
     ).fetchall()
@@ -3844,7 +3858,7 @@ def _check_entity_backfill_needed(conn: Connection) -> AuditCheck:
         per_year: Counter[str] = Counter()
         for group in (iban_rows, alias_tx_rows, alias_doc_rows):
             for r in group:
-                per_year[_years_from([r["yr"]])[0]] += r["n"]
+                per_year[_years_from(conn, [r["yr"]])[0]] += r["n"]
         years = sorted(per_year)
         by_year = ", ".join(f"{yr}: {cnt}" for yr, cnt in sorted(per_year.items()))
         return check(
@@ -3913,9 +3927,10 @@ def _check_entity_vat_consistency(conn: Connection) -> AuditCheck:
     # Grouped by year as well as by grid, so the outlier documents can be dated:
     # the per-entity aggregation below sums the years back together, and the
     # years kept are those of the OUTLIER families — the documents to review.
+    year_sql = load_closing(conn).sql_year
     rows = conn.execute(
         "SELECT e.id AS entity_id, e.name, dvl.vat_grid_code AS grid, "
-        "       SUBSTR(d.document_date, 1, 4) AS yr, COUNT(*) AS cnt "
+        f"       {year_sql('d.document_date')} AS yr, COUNT(*) AS cnt "
         "FROM entities e "
         "JOIN documents d ON d.entity_id = e.id "
         "  AND d.is_void = 0 AND d.not_invoice_or_assimilated = 0 "
@@ -3948,7 +3963,7 @@ def _check_entity_vat_consistency(conn: Connection) -> AuditCheck:
             family_totals[family] = family_totals.get(family, 0) + e["cnt"]
             grids = family_grids.setdefault(family, {})
             grids[grid] = grids.get(grid, 0) + e["cnt"]
-            family_years.setdefault(family, set()).update(_years_from([e["yr"]]))
+            family_years.setdefault(family, set()).update(_years_from(conn, [e["yr"]]))
 
         if len(family_totals) < 2:
             continue
@@ -4020,11 +4035,12 @@ def _check_bs_currency_mixing(conn: Connection) -> AuditCheck:
     check = functools.partial(
         AuditCheck, M_("B/S single-currency"), severity="error", description=desc, scope="global"
     )
+    year_sql = load_closing(conn).sql_year
     rows = conn.execute(
         "SELECT jel.account_code, "
         "  COUNT(DISTINCT COALESCE(jel.original_currency, 'EUR')) AS n_ccy, "
         "  GROUP_CONCAT(DISTINCT COALESCE(jel.original_currency, 'EUR')) AS ccys, "
-        "  GROUP_CONCAT(DISTINCT SUBSTR(je.entry_date, 1, 4)) AS yrs "
+        f"  GROUP_CONCAT(DISTINCT {year_sql('je.entry_date')}) AS yrs "
         "FROM journal_entry_lines jel "
         "JOIN journal_entries je ON je.id = jel.entry_id "
         "WHERE SUBSTR(jel.account_code, 1, 1) IN ('1','2','3','4','5') "
@@ -4034,7 +4050,7 @@ def _check_bs_currency_mixing(conn: Connection) -> AuditCheck:
     if rows:
         # Every year the account carries lines in: the mixing corrupts the
         # account as a whole, not one dated row.
-        years = _years_from(y for r in rows for y in (r["yrs"] or "").split(","))
+        years = _years_from(conn, (y for r in rows for y in (r["yrs"] or "").split(",")))
         parts = [f"{r['account_code']} ({r['ccys']}; {r['yrs']})" for r in rows[:10]]
         suffix = M_(" (and {count} more)", count=len(rows) - 10) if len(rows) > 10 else ""
         return check(
@@ -4179,7 +4195,7 @@ def _check_allocation_sign_mismatches(conn: Connection) -> AuditCheck:
             )
         sample = "; ".join(details_parts[:10])
         suffix = M_(" (and {count} more)", count=len(rows) - 10) if len(rows) > 10 else ""
-        years = _years_from(r["tx_date"] for r in rows)
+        years = _years_from(conn, (r["tx_date"] for r in rows))
         return check(
             passed=False,
             details=M_(
@@ -4237,7 +4253,7 @@ def _check_na_docs_with_vat_expansion(conn: Connection, year: int | None = None)
     if payroll_eid is not None:
         payroll_clause = " AND (d.entity_id IS NULL OR d.entity_id != ?)"
         payroll_params = [payroll_eid]
-    yc, yp = _year_clause("bt", "tx_date", year)
+    yc, yp = _year_clause(conn, "bt", "tx_date", year)
     rows = conn.execute(
         "SELECT bt.id, bt.amount "
         "FROM bank_transactions bt "
@@ -4329,7 +4345,7 @@ def _check_open_items(conn: Connection) -> AuditCheck:
             shown=shown,
             more=more,
         ),
-        years=_years_from(day for day, _, _ in found),
+        years=_years_from(conn, (day for day, _, _ in found)),
     )
 
 
